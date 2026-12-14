@@ -1,1 +1,1 @@
-"""Fine-tuning entry points: ``python -m iona.finetune.intensity``."""
+"""Fine-tuning entry points: ``python -m iona.finetune.<task>``."""

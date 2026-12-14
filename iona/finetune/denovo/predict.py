@@ -8,7 +8,7 @@ Example:
         --output predictions.csv --evaluate --summary metrics.json
 
 Multi-GPU:
-    accelerate launch --num_processes 4 --module iona.predict_denovo run.mgf \\
+    accelerate launch --num_processes 4 --module iona.finetune.denovo.predict run.mgf \\
         --checkpoint runs/denovo-50m/final --output predictions.csv
 """
 
@@ -31,7 +31,11 @@ from tqdm.auto import tqdm
 
 from iona.chemistry import PROTON_MASS, WATER_MASS
 from iona.data import normalize_annotation, top_peaks
-from iona.denovo import DenovoMetrics, area_under_precision_coverage, residue_masses
+from iona.finetune.denovo.metrics import (
+    DenovoMetrics,
+    area_under_precision_coverage,
+    residue_masses,
+)
 from iona.modeling_iona import IonaForDenovo
 from iona.processing_iona import IonaDataCollatorForDenovo, IonaProcessor
 from iona.spectrum_files import InputSpectrum, count_spectra, read_spectra
@@ -103,8 +107,10 @@ class DenovoPredictor:
         """Model inputs for one spectrum; raises ValueError if the model cannot take it."""
         max_charge = self.model.config.max_charge
         if spectrum.charge > max_charge:
-            raise ValueError(f"{describe(source, spectrum)}: charge {spectrum.charge} exceeds "
-                             f"the model's max_charge={max_charge}")
+            raise ValueError(
+                f"{describe(source, spectrum)}: charge {spectrum.charge} exceeds "
+                f"the model's max_charge={max_charge}"
+            )
         # Keep the max_peaks most intense peaks, as Casanovo does. top_peaks returns tensors,
         # which the processor needs: it reads a numpy array as a batch of scalars.
         mz, intensity = top_peaks(spectrum.mz, spectrum.intensity, self.processor.max_peaks)
@@ -197,8 +203,10 @@ class DenovoPredictor:
     ) -> dict:
         """Score a prediction against the spectrum's annotation."""
         if not spectrum.annotation:
-            raise ValueError(f"{describe(source, spectrum)} has no SEQ annotation; --evaluate "
-                             "needs one on every spectrum")
+            raise ValueError(
+                f"{describe(source, spectrum)} has no SEQ annotation; --evaluate "
+                "needs one on every spectrum"
+            )
         try:
             true_peptide = normalize_annotation(spectrum.annotation)
         except ValueError as error:
@@ -335,8 +343,9 @@ def main(argv: list[str] | None = None) -> int:
         rows.extend(file_rows)
         summaries[str(source)] = summary
         if state.is_main_process:
-            logger.info("%s: %s in %.1fs", source.name, json.dumps(summary),
-                        time.perf_counter() - started)
+            logger.info(
+                "%s: %s in %.1fs", source.name, json.dumps(summary), time.perf_counter() - started
+            )
 
     if state.is_main_process:
         columns = COLUMNS + (EVALUATION_COLUMNS if args.evaluate else [])

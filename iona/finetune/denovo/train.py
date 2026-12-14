@@ -15,7 +15,7 @@ from transformers import HfArgumentParser, TrainingArguments, set_seed
 
 from iona.configuration_iona import IonaConfig, IonaDenovoConfig
 from iona.data import build_massive_kb_denovo_split, build_ninespecies_denovo_split
-from iona.denovo import DenovoTrainer
+from iona.finetune.denovo.trainer import DenovoTrainer
 from iona.modeling_iona import IonaForDenovo, IonaForPreTraining
 from iona.processing_iona import IonaDataCollatorForDenovo, IonaProcessor
 from iona.tokenization_iona import IonaPeptideTokenizer
@@ -102,15 +102,23 @@ def build_denovo_datasets(
     if data_args.max_train_samples > 0:
         train = train.select(range(min(data_args.max_train_samples, len(train))))
     train = build_massive_kb_denovo_split(
-        train, processor, tokenizer, max_peptide_length=model_args.max_peptide_length,
-        max_charge=model_args.max_charge, num_proc=num_proc,
+        train,
+        processor,
+        tokenizer,
+        max_peptide_length=model_args.max_peptide_length,
+        max_charge=model_args.max_charge,
+        num_proc=num_proc,
     )
     evaluation = load_dataset(data_args.eval_dataset_repo, split=data_args.eval_split)
     if data_args.max_eval_samples > 0:
         evaluation = evaluation.select(range(min(data_args.max_eval_samples, len(evaluation))))
     evaluation = build_ninespecies_denovo_split(
-        evaluation, processor, tokenizer, max_peptide_length=model_args.max_peptide_length,
-        max_charge=model_args.max_charge, num_proc=num_proc,
+        evaluation,
+        processor,
+        tokenizer,
+        max_peptide_length=model_args.max_peptide_length,
+        max_charge=model_args.max_charge,
+        num_proc=num_proc,
     )
     return DatasetDict(train=train, evaluation=evaluation)
 
@@ -148,17 +156,24 @@ def main(argv: list[str] | None = None) -> int:
             project=training_args.wandb_project,
             run_name=training_args.run_name,
             entity=training_args.wandb_entity,
-            config={"model": asdict(model_args), "data": asdict(data_args),
-                    "training": training_args.to_dict()},
+            config={
+                "model": asdict(model_args),
+                "data": asdict(data_args),
+                "training": training_args.to_dict(),
+            },
         )
     try:
         if training_args.process_index == 0:
             total = sum(p.numel() for p in model.parameters())
             trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-            origin = ("RANDOM INIT (control)" if model_args.random_init
-                      else model_args.pretrained_path)
-            print(f"[denovo] {total / 1e6:.2f}M params, {trainable / 1e6:.2f}M trainable; "
-                  f"encoder from {origin}; freeze_encoder={model_args.freeze_encoder}", flush=True)
+            origin = (
+                "RANDOM INIT (control)" if model_args.random_init else model_args.pretrained_path
+            )
+            print(
+                f"[denovo] {total / 1e6:.2f}M params, {trainable / 1e6:.2f}M trainable; "
+                f"encoder from {origin}; freeze_encoder={model_args.freeze_encoder}",
+                flush=True,
+            )
 
         if data_args.preprocessed_dataset_dir:
             datasets = load_from_disk(data_args.preprocessed_dataset_dir)
@@ -167,8 +182,11 @@ def main(argv: list[str] | None = None) -> int:
                 datasets = build_denovo_datasets(model_args, data_args, processor, tokenizer)
         train, evaluation = datasets["train"], datasets["evaluation"]
         if training_args.process_index == 0:
-            print(f"[denovo] train={len(train):,} eval={len(evaluation):,} "
-                  f"({data_args.eval_dataset_repo}:{data_args.eval_split})", flush=True)
+            print(
+                f"[denovo] train={len(train):,} eval={len(evaluation):,} "
+                f"({data_args.eval_dataset_repo}:{data_args.eval_split})",
+                flush=True,
+            )
 
         trainer = DenovoTrainer(
             model=model,

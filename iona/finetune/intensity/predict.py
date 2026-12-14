@@ -15,6 +15,7 @@ from accelerate import PartialState
 from tqdm.auto import tqdm
 
 from iona.chemistry import PROSIT_RESIDUE_MASSES, PROTON_MASS, WATER_MASS
+from iona.finetune.denovo.predict import resolve_device
 from iona.finetune.intensity.data import (
     PROSIT_ALPHABET,
     IonaIntensityProcessor,
@@ -22,7 +23,6 @@ from iona.finetune.intensity.data import (
     prosit_fragment_ladder,
 )
 from iona.modeling_iona import IonaForIntensityPrediction
-from iona.predict_denovo import resolve_device
 
 logger = logging.getLogger(__name__)
 
