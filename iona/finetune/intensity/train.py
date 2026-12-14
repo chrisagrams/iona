@@ -6,7 +6,7 @@ Training batches are built by ion budget (``--ion_pair_budget``/``--ion_budget``
 ``--per_device_train_batch_size`` is ignored. Watch ``eval_spectral_angle_median``; the
 holdout is scored once, after the last step, into ``holdout_metrics.json``.
 
-    python -m iona.finetune_intensity \
+    python -m iona.finetune.intensity \
         --args_file configs/finetune/intensity-prosit-200m/training.args
 
 The encoder is frozen by default; ``--freeze_encoder false`` fine-tunes it at its own
@@ -30,13 +30,15 @@ from transformers import HfArgumentParser, TrainingArguments, set_seed
 
 from iona.callbacks import WalltimeCheckpointCallback
 from iona.configuration_iona import IonaConfig, IonaIntensityPredictionConfig
-from iona.intensity import (
+from iona.finetune.intensity.data import (
     SPLITS,
-    IntensityTrainer,
     IonaIntensityProcessor,
     PrositIntensityDataset,
-    evaluate_split,
     fit_intensity_prior,
+)
+from iona.finetune.intensity.trainer import (
+    IntensityTrainer,
+    evaluate_split,
     gather_arrays,
     intensity_metrics,
     summarize_spectral_angles,
@@ -81,24 +83,10 @@ def load_encoder(model_args: IntensityModelArguments) -> IonaModel:
     """Lift the encoder out of a pretraining checkpoint, or build a same-shaped random one."""
     if model_args.random_init:
         return IonaModel(IonaConfig.from_pretrained(model_args.pretrained_path))
-    # MSDelta-era checkpoints store msdelta.* keys; a no-op for Iona checkpoints.
-    return IonaForPreTraining.from_pretrained(
-        model_args.pretrained_path, key_mapping={r"^msdelta\.": "iona."}
-    ).iona
-
-
-def encoder_init(model_args: IntensityModelArguments) -> str:
-    """The control label recorded with the holdout metrics."""
-    if not model_args.use_encoder_states:
-        return "none"
-    return "random" if model_args.random_init else "pretrained"
+    return IonaForPreTraining.from_pretrained(model_args.pretrained_path).iona
 
 
 def main(argv: list[str] | None = None) -> int:
-    local_rank = int(os.environ.get("LOCAL_RANK", "-1"))
-    if local_rank >= 0 and torch.xpu.is_available():
-        torch.xpu.set_device(local_rank)
-
     parser = HfArgumentParser(
         (IntensityModelArguments, IntensityDataArguments, IntensityTrainingArguments)  # pyright: ignore[reportArgumentType]
     )
@@ -250,7 +238,6 @@ def train_and_evaluate(
     }
     prosit = np.load(data_dir / "holdout" / "prosit_spectral_angle.npy", mmap_mode="r")
     metrics["holdout/prosit_rnn_spectral_angle_median"] = float(np.median(prosit[holdout.indices]))
-    metrics["encoder_init"] = encoder_init(model_args)
     metrics["checkpoint"] = model_args.pretrained_path
     metrics["world_size"] = accelerator.num_processes
     print(json.dumps(metrics, indent=2))

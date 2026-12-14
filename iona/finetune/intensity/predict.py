@@ -36,7 +36,7 @@ from tqdm.auto import tqdm
 
 from iona.chemistry import PROSIT_RESIDUE_MASSES, PROTON_MASS, WATER_MASS
 from iona.data import normalize_annotation
-from iona.intensity import IonaIntensityProcessor, prosit_fragment_ladder
+from iona.finetune.intensity.data import IonaIntensityProcessor, prosit_fragment_ladder
 from iona.modeling_iona import IonaForIntensityPrediction
 from iona.predict_denovo import resolve_device
 from iona.tokenization_iona import TOKEN_PATTERN

@@ -1,4 +1,4 @@
---pretrained_path /flare/UIC-HPC/homes/cgrams/msdelta-runs/msdelta-200m-production-01/final
+--pretrained_path Gaolaboratory/iona-base-200m
 --data_dir /flare/UIC-HPC/homes/cgrams/prosit-dataset/arrays
 --run_name intensity-prosit-200m-random
 --output_dir ./runs/intensity-prosit-200m-random
