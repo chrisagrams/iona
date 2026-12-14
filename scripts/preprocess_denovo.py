@@ -16,7 +16,11 @@ from pathlib import Path
 from huggingface_hub import snapshot_download
 from transformers import HfArgumentParser
 
-from iona.finetune_denovo import DenovoDataArguments, DenovoModelArguments, build_denovo_datasets
+from iona.finetune.denovo.train import (
+    DenovoDataArguments,
+    DenovoModelArguments,
+    build_denovo_datasets,
+)
 from iona.processing_iona import IonaProcessor
 from iona.tokenization_iona import IonaPeptideTokenizer
 
@@ -41,9 +45,11 @@ def main(argv: list[str] | None = None) -> int:
     datasets.save_to_disk(
         data_args.preprocessed_dataset_dir, num_proc=data_args.preprocessing_num_workers or None
     )
-    print(f"[denovo] saved train={len(datasets['train']):,} "
-          f"evaluation={len(datasets['evaluation']):,} to {data_args.preprocessed_dataset_dir}",
-          flush=True)
+    print(
+        f"[denovo] saved train={len(datasets['train']):,} "
+        f"evaluation={len(datasets['evaluation']):,} to {data_args.preprocessed_dataset_dir}",
+        flush=True,
+    )
     return 0
 
 
