@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import cast
 
 from transformers import HfArgumentParser, TrainingArguments, set_seed
 
@@ -15,13 +15,16 @@ from iona.finetune.intensity.data import (
     IonaIntensityProcessor,
     fit_intensity_prior,
     load_prosit_splits,
+    sample_rows,
 )
 from iona.finetune.intensity.trainer import (
     IntensityTrainer,
     SpectralAngleMetric,
 )
-from iona.modeling_iona import IonaForIntensityPrediction, IonaForPreTraining, IonaModel
-from iona.wandb_distributed import init_wandb_run
+from iona.modeling_iona import IonaForIntensityPrediction
+from iona.wandb_distributed import finetune_wandb_run
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -56,11 +59,23 @@ class IntensityTrainingArguments(TrainingArguments):
     encoder_learning_rate: float = 1e-5
 
 
-def load_encoder(model_args: IntensityModelArguments) -> IonaModel:
-    """Lift the encoder out of a pretraining checkpoint, or build a same-shaped random one."""
+def build_model(model_args: IntensityModelArguments) -> IonaForIntensityPrediction:
+    """Load the encoder of a pretraining checkpoint under a fresh head, or a same-shaped random model."""
+    config = IonaIntensityPredictionConfig(
+        encoder=IonaConfig.from_pretrained(model_args.pretrained_path),
+        head_hidden_size=model_args.head_hidden_size,
+        head_dropout=model_args.head_dropout,
+        use_encoder_states=model_args.use_encoder_states,
+    )
     if model_args.random_init:
-        return IonaModel(IonaConfig.from_pretrained(model_args.pretrained_path))
-    return IonaForPreTraining.from_pretrained(model_args.pretrained_path).iona
+        model = IonaForIntensityPrediction(config)
+    else:
+        model = IonaForIntensityPrediction.from_pretrained(
+            model_args.pretrained_path, config=config
+        )
+    if model_args.freeze_encoder:
+        model.freeze_encoder()
+    return model
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -72,17 +87,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     if not model_args.freeze_encoder and not model_args.use_encoder_states:
         parser.error("--freeze_encoder false needs an encoder; drop --use_encoder_states false")
+    logging.basicConfig(format="%(asctime)s %(name)s: %(message)s")
+    logger.setLevel(logging.INFO)
     out_dir = Path(training_args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    if training_args.wandb_project:
-        os.environ.setdefault("WANDB_PROJECT", training_args.wandb_project)
-        os.environ.setdefault("WANDB_DIR", str(out_dir))
-    if training_args.wandb_entity:
-        os.environ.setdefault("WANDB_ENTITY", training_args.wandb_entity)
-    training_args.report_to = ["wandb"] if training_args.wandb_project else []
-    # The processor builds the model inputs; the loss needs only `labels`.
+    # The processor builds the model inputs from columns forward() does not take.
     training_args.remove_unused_columns = False
-    training_args.label_names = ["labels"]
     # Score each batch as it comes instead of holding every prediction of the test split.
     training_args.batch_eval_metrics = True
     # Checkpointing recomputes encoder activations, which only a trained encoder has.
@@ -91,36 +101,14 @@ def main(argv: list[str] | None = None) -> int:
     )
     set_seed(training_args.seed)
 
-    wandb_run = None
-    if training_args.wandb_project:
-        wandb_run = init_wandb_run(
-            project=training_args.wandb_project,
-            run_name=training_args.run_name or out_dir.name,
-            entity=training_args.wandb_entity,
-            config={},
-        )
-    # init_wandb_run returns None on every rank but each node's local rank 0.
-    if wandb_run is not None:
-        # A resumed job reattaches to the same run; its stored config comes back
-        # JSON-round-tripped (e.g. int keys as strings), so allow value changes.
-        wandb_run.config.update(
-            {
-                "model_args": asdict(model_args),
-                "data": asdict(data_args),
-            },
-            allow_val_change=True,
-        )
-    try:
+    with finetune_wandb_run(
+        project=training_args.wandb_project,
+        entity=training_args.wandb_entity,
+        run_name=training_args.run_name or out_dir.name,
+        output_dir=out_dir,
+        config={"model_args": asdict(model_args), "data": asdict(data_args)},
+    ):
         return train_and_evaluate(model_args, data_args, training_args)
-    except BaseException:
-        # Mark the W&B run as failed rather than finished.
-        if wandb_run is not None:
-            wandb_run.finish(exit_code=1)
-            wandb_run = None
-        raise
-    finally:
-        if wandb_run is not None:
-            wandb_run.finish()
 
 
 def train_and_evaluate(
@@ -129,34 +117,28 @@ def train_and_evaluate(
     training_args: IntensityTrainingArguments,
 ) -> int:
     seed = training_args.seed
-    encoder = load_encoder(model_args)
-    config = IonaIntensityPredictionConfig(
-        encoder=cast(IonaConfig, encoder.config),
-        head_hidden_size=model_args.head_hidden_size,
-        head_dropout=model_args.head_dropout,
-        use_encoder_states=model_args.use_encoder_states,
-    )
+    model = build_model(model_args)
+    config = model.config
     # Rank 0 downloads and encodes the splits; the other ranks then read its cache.
     with training_args.main_process_first(local=False, desc="Prosit data"):
         data = load_prosit_splits(data_args.dataset_repo, config)
-    train = data["train"].subset(data_args.max_train_samples, seed)
-    validation = data["val"].subset(data_args.eval_samples, seed)
-    test = data["test"].subset(data_args.max_test_samples, seed)
-    model = IonaForIntensityPrediction(
-        config, encoder=encoder, freeze_encoder=model_args.freeze_encoder
-    )
+    train = sample_rows(data["train"], data_args.max_train_samples, seed)
+    validation = sample_rows(data["val"], data_args.eval_samples, seed)
+    test = sample_rows(data["test"], data_args.max_test_samples, seed)
     processor = IonaIntensityProcessor(
-        fit_intensity_prior(train.subset(data_args.prior_samples, seed + 1), config),
+        fit_intensity_prior(sample_rows(train, data_args.prior_samples, seed + 1), config),
         max_fragment_charge=config.max_fragment_charge,
     )
-    trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     if training_args.process_index == 0:
         origin = "RANDOM INIT (control)" if model_args.random_init else model_args.pretrained_path
-        print(
-            f"[intensity] {trainable:,} trainable parameters; train spectra: {len(train):,}; "
-            f"encoder from {origin}; freeze_encoder={model_args.freeze_encoder}; "
-            f"use_encoder_states={model_args.use_encoder_states}",
-            flush=True,
+        logger.info(
+            "%s trainable parameters; train spectra: %s; encoder from %s; "
+            "freeze_encoder=%s; use_encoder_states=%s",
+            f"{model.num_parameters(only_trainable=True):,}",
+            f"{len(train):,}",
+            origin,
+            model_args.freeze_encoder,
+            model_args.use_encoder_states,
         )
 
     trainer = IntensityTrainer(
@@ -169,9 +151,7 @@ def train_and_evaluate(
         compute_metrics=SpectralAngleMetric(),
         ion_pair_budget=data_args.ion_pair_budget,
         ion_budget=data_args.ion_budget,
-        encoder_learning_rate=(
-            None if model_args.freeze_encoder else training_args.encoder_learning_rate
-        ),
+        encoder_learning_rate=training_args.encoder_learning_rate,
     )
     if deadline := os.environ.get("IONA_JOB_DEADLINE_EPOCH"):
         margin = float(os.environ.get("IONA_CHECKPOINT_MARGIN_SECONDS", "900"))
@@ -181,7 +161,7 @@ def train_and_evaluate(
     if trainer.state.global_step < trainer.state.max_steps:
         # Stopped at the walltime margin after saving a checkpoint; the test
         # pass would not fit, so resume and evaluate in the next job.
-        print(f"stopped early at step {trainer.state.global_step}; resume to finish")
+        logger.warning("stopped early at step %d; resume to finish", trainer.state.global_step)
         return 0
     trainer.save_model()
 

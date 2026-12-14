@@ -7,7 +7,6 @@ import re
 import datasets
 import numpy as np
 import torch
-from torch.utils.data import Dataset
 from transformers import FeatureExtractionMixin
 
 from iona.chemistry import PROSIT_RESIDUE_MASSES, PROTON_MASS, WATER_MASS
@@ -36,6 +35,14 @@ def encode_peptide(peptide: str, max_length: int) -> list[int]:
     if not 2 <= len(tokens) <= max_length:
         raise ValueError(f"peptide {peptide!r}: length {len(tokens)} is outside 2-{max_length}")
     return [PROSIT_ALPHABET[token] for token in tokens]
+
+
+def pack_sequences(encoded: list[list[int]], max_length: int) -> np.ndarray:
+    """Right-pad Prosit integer encodings into a (peptides, max_length) array; 0 is padding."""
+    sequence_integer = np.zeros((len(encoded), max_length), dtype=np.int8)
+    for row, tokens in enumerate(encoded):
+        sequence_integer[row, : len(tokens)] = tokens
+    return sequence_integer
 
 
 def prosit_fragment_ladder(
@@ -140,26 +147,31 @@ class IonaIntensityProcessor(FeatureExtractionMixin):
         return batch
 
 
-def encode_prosit_rows(batch: dict, max_length: int) -> dict[str, np.ndarray]:
-    """Hub rows -> integer sequence, precursor charge, collision energy and intensities."""
+def encode_prosit_rows(batch: dict, max_length: int, max_fragment_charge: int) -> dict:
+    """Hub rows -> integer sequence, precursor charge, collision energy, labels and ion count."""
     peptides, inverse = np.unique(batch["modified_sequence"], return_inverse=True)
-    sequence_integer = np.zeros((len(peptides), max_length), dtype=np.int8)
-    for row, peptide in enumerate(peptides):
-        # The Hub spells unmodified termini as "[]-" and "-[]".
-        match = re.match(r"^\[\]-(.*)-\[\]$", peptide)
-        tokens = encode_peptide(match.group(1) if match else peptide, max_length)
-        sequence_integer[row, : len(tokens)] = tokens
+    # The Hub spells unmodified termini as "[]-" and "-[]".
+    unique_sequences = pack_sequences(
+        [
+            encode_peptide(re.sub(r"^\[\]-(.*)-\[\]$", r"\1", peptide), max_length)
+            for peptide in peptides
+        ],
+        max_length,
+    )
+    sequence_integer = unique_sequences[inverse.reshape(-1)]
+    precursor_charge = np.argmax(batch["precursor_charge_onehot"], axis=1) + 1
+    length = (sequence_integer > 0).sum(axis=1)
     return {
-        "sequence_integer": sequence_integer[inverse.reshape(-1)],
-        "precursor_charge": np.argmax(batch["precursor_charge_onehot"], axis=1) + 1,
+        "sequence_integer": sequence_integer,
+        "precursor_charge": precursor_charge,
         "collision_energy": batch["collision_energy_aligned_normed"],
-        "intensities": batch["intensities_raw"],
+        "labels": batch["intensities_raw"],
+        # Possible b/y ions per spectrum: the encoder's sequence length, for batching.
+        "num_ions": (length - 1) * 2 * np.minimum(precursor_charge, max_fragment_charge),
     }
 
 
-def load_prosit_splits(
-    repo: str, config: IonaIntensityPredictionConfig
-) -> dict[str, PrositIntensityDataset]:
+def load_prosit_splits(repo: str, config: IonaIntensityPredictionConfig) -> datasets.DatasetDict:
     """Load the Hub splits, encoded once into the ``datasets`` cache."""
     features = datasets.Features(
         {
@@ -168,9 +180,8 @@ def load_prosit_splits(
             ),
             "precursor_charge": datasets.Value("int8"),
             "collision_energy": datasets.Value("float32"),
-            "intensities": datasets.Sequence(
-                datasets.Value("float32"), length=config.num_ion_slots
-            ),
+            "labels": datasets.Sequence(datasets.Value("float32"), length=config.num_ion_slots),
+            "num_ions": datasets.Value("int32"),
         }
     )
     columns = [
@@ -186,62 +197,25 @@ def load_prosit_splits(
         batch_size=10_000,
         remove_columns=columns,
         features=features,
-        fn_kwargs={"max_length": config.max_sequence_length},
+        fn_kwargs={
+            "max_length": config.max_sequence_length,
+            "max_fragment_charge": config.max_fragment_charge,
+        },
         desc="Encoding Prosit peptides",
     )
-    return {name: PrositIntensityDataset(split) for name, split in encoded.items()}
+    return encoded.with_format("numpy")
 
 
-class PrositIntensityDataset(Dataset):
-    """An encoded Prosit split, optionally restricted to a row subset."""
-
-    def __init__(self, table: datasets.Dataset, indices: np.ndarray | None = None):
-        self.table = table.with_format("numpy")
-        self.indices = np.arange(len(table)) if indices is None else np.sort(indices)
-
-    def __len__(self) -> int:
-        return len(self.indices)
-
-    def rows(self, rows: np.ndarray, columns: list[str]) -> dict[str, np.ndarray]:
-        """The given columns of the given table rows, in row order."""
-        return self.table.select_columns(columns)[rows]
-
-    def ion_counts(self) -> list[int]:
-        """Possible b/y ions per spectrum: the encoder's sequence length."""
-        rows = self.rows(self.indices, ["sequence_integer", "precursor_charge"])
-        length = (rows["sequence_integer"] > 0).sum(axis=1)
-        charge = np.minimum(rows["precursor_charge"], 3)
-        return ((length - 1) * 2 * charge).tolist()
-
-    def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
-        return self.__getitems__([index])[0]
-
-    def __getitems__(self, indices: list[int]) -> list[dict[str, torch.Tensor]]:
-        # Read whole batches in row order: one pass over the cache instead of one
-        # seek per spectrum.
-        rows = self.indices[np.asarray(indices)]
-        order = np.argsort(rows)
-        table = self.table[rows[order]]
-        batch = {
-            "sequence_integer": torch.from_numpy(table["sequence_integer"].astype(np.int64)),
-            "precursor_charge": torch.from_numpy(table["precursor_charge"].astype(np.int64)),
-            "collision_energy": torch.from_numpy(table["collision_energy"]),
-            "labels": torch.from_numpy(table["intensities"]),
-        }
-        restore = np.empty_like(order)
-        restore[order] = np.arange(len(order))
-        return [{name: values[i] for name, values in batch.items()} for i in restore]
-
-    def subset(self, n_rows: int | None, seed: int) -> PrositIntensityDataset:
-        """Return a seeded random subset of at most ``n_rows`` spectra."""
-        if n_rows is None or n_rows >= len(self):
-            return self
-        chosen = np.random.default_rng(seed).choice(self.indices, n_rows, replace=False)
-        return PrositIntensityDataset(self.table, chosen)
+def sample_rows(dataset: datasets.Dataset, n_rows: int | None, seed: int) -> datasets.Dataset:
+    """A seeded random subset of at most ``n_rows`` rows, kept in table order."""
+    if n_rows is None or n_rows >= len(dataset):
+        return dataset
+    rows = np.random.default_rng(seed).choice(len(dataset), n_rows, replace=False)
+    return dataset.select(np.sort(rows))
 
 
 def fit_intensity_prior(
-    dataset: PrositIntensityDataset,
+    dataset: datasets.Dataset,
     config: IonaIntensityPredictionConfig,
     *,
     batch_size: int = 65_536,
@@ -254,12 +228,9 @@ def fit_intensity_prior(
     shape = (config.max_precursor_charge, config.max_sequence_length, config.num_ion_slots)
     sums = np.zeros(shape)
     counts = np.zeros(shape)
-    for start in range(0, len(dataset), batch_size):
-        rows = dataset.rows(
-            dataset.indices[start : start + batch_size],
-            ["sequence_integer", "precursor_charge", "intensities"],
-        )
-        intensities = rows["intensities"].astype(np.float64)
+    columns = ["sequence_integer", "precursor_charge", "labels"]
+    for rows in dataset.select_columns(columns).with_format("numpy").iter(batch_size=batch_size):
+        intensities = rows["labels"].astype(np.float64)
         charge = rows["precursor_charge"].astype(np.int64) - 1
         length = (rows["sequence_integer"] > 0).sum(axis=1) - 1
         scored = intensities >= 0

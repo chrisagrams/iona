@@ -329,6 +329,16 @@ def masked_spectral_angle(predicted: Tensor, target: Tensor, mask: Tensor) -> Te
     return 1.0 - 2.0 * torch.arccos(cosine) / math.pi
 
 
+def scored_spectral_angles(predicted: Tensor, labels: Tensor, valid: Tensor) -> Tensor:
+    """Spectral angle of each spectrum with signal, over its possible ions that have a label.
+
+    Labels below 0 mark unscored ions; spectra without a positive scored label are dropped.
+    """
+    scored = valid & (labels >= 0)
+    has_signal = (labels.clamp_min(0.0) * scored).sum(dim=-1) > 0
+    return masked_spectral_angle(predicted, labels, scored)[has_signal]
+
+
 class FragmentIntensityHead(nn.Module):
     """Score each theoretical ion from its encoder state and Prosit's inputs."""
 
@@ -948,32 +958,33 @@ class IonaForIntensityPrediction(IonaPreTrainedModel):
     """Iona encoder with a Prosit-style fragment-intensity head.
 
     Inputs are the theoretical ions of each peptide, built by
-    ``IonaDataCollatorForIntensityPrediction``: packed m/z, prior-weighted
+    ``IonaIntensityProcessor``: packed m/z, prior-weighted
     log intensities, and each ion's slot in Prosit's flat layout. Predictions
     are returned in that layout, max-normalized, with -1 for impossible ions.
+
+    Fine-tune from a pretraining checkpoint with
+    ``IonaForIntensityPrediction.from_pretrained(path, config=config)``: its
+    ``iona.*`` encoder weights load and the head is freshly initialized.
     """
 
     config_class: type[PretrainedConfig] | None = IonaIntensityPredictionConfig
 
-    def __init__(
-        self,
-        config: IonaIntensityPredictionConfig,
-        encoder: IonaModel | None = None,
-        freeze_encoder: bool = False,
-    ):
+    def __init__(self, config: IonaIntensityPredictionConfig):
         super().__init__(config)
-        self.iona = encoder if encoder is not None else IonaModel(config.encoder)
+        self.iona = IonaModel(config.encoder)
         self.intensity_head = FragmentIntensityHead(config)
         self._encoder_is_frozen = False
-        if encoder is None:
-            self.post_init()
-        else:
-            self.intensity_head.apply(self._init_weights)
+        self.post_init()
         # No peak is ever masked here, so the mask token would sit unused (and
         # trip DDP's unused-parameter check) when the encoder is fine-tuned.
         self.iona.embed.mask_token.requires_grad_(False)
-        if freeze_encoder:
-            self.freeze_encoder()
+
+    @classmethod
+    def from_pretrained(cls, *args, **kwargs):
+        # Loading rebuilds every parameter with requires_grad=True, undoing __init__.
+        model = super().from_pretrained(*args, **kwargs)
+        model.iona.embed.mask_token.requires_grad_(False)
+        return model
 
     def freeze_encoder(self) -> None:
         """Freeze the encoder and keep its stochastic layers disabled."""
@@ -1006,13 +1017,12 @@ class IonaForIntensityPrediction(IonaPreTrainedModel):
         if not self.config.use_encoder_states:
             hidden_states = mz.new_zeros((*mz.shape, self.config.encoder.hidden_size))
         else:
-            with torch.set_grad_enabled(torch.is_grad_enabled() and not self._encoder_is_frozen):
-                hidden_states = self.iona(
-                    mz=mz,
-                    log_intensity=log_intensity,
-                    attention_mask=attention_mask,
-                    return_dict=True,
-                ).last_hidden_state
+            hidden_states = self.iona(
+                mz=mz,
+                log_intensity=log_intensity,
+                attention_mask=attention_mask,
+                return_dict=True,
+            ).last_hidden_state
         ion_logits = self.intensity_head(
             hidden_states, ion_slots, precursor_charge, peptide_length, collision_energy
         )
@@ -1023,9 +1033,7 @@ class IonaForIntensityPrediction(IonaPreTrainedModel):
         rows, slots = rows[present], ion_slots[present]
         logits = ion_logits.new_full((mz.shape[0], self.config.num_ion_slots), float("-inf"))
         logits = logits.index_put((rows, slots), ion_logits[present])
-        valid = torch.zeros_like(logits, dtype=torch.bool).index_put(
-            (rows, slots), torch.ones_like(slots, dtype=torch.bool)
-        )
+        valid = logits.isfinite()
         probabilities = torch.nan_to_num(F.softmax(logits, dim=-1), nan=0.0)
         intensities = probabilities / probabilities.amax(dim=-1, keepdim=True).clamp_min(1e-12)
         intensities = intensities.masked_fill(~valid, -1.0)
@@ -1034,12 +1042,8 @@ class IonaForIntensityPrediction(IonaPreTrainedModel):
         if labels is not None:
             if labels.shape != valid.shape:
                 raise ValueError(f"labels must have shape (batch, {valid.shape[1]})")
-            scored = valid & (labels >= 0)
-            has_signal = (labels.clamp_min(0.0) * scored).sum(dim=-1) > 0
-            angle = masked_spectral_angle(probabilities, labels, scored)
-            loss = (
-                (1.0 - angle[has_signal]).mean() if has_signal.any() else probabilities.sum() * 0.0
-            )
+            angles = scored_spectral_angles(probabilities, labels, valid)
+            loss = (1.0 - angles).mean() if angles.numel() else probabilities.sum() * 0.0
 
         if not return_dict:
             result = (intensities,)

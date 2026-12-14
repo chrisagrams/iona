@@ -20,6 +20,7 @@ from iona.finetune.intensity.data import (
     PROSIT_ALPHABET,
     IonaIntensityProcessor,
     encode_peptide,
+    pack_sequences,
     prosit_fragment_ladder,
 )
 from iona.modeling_iona import IonaForIntensityPrediction
@@ -50,12 +51,9 @@ def read_peptides(path: Path, max_length: int, max_charge: int) -> pd.DataFrame:
         raise ValueError(
             "\n".join(errors[:20] + ([f"... {len(errors) - 20} more"] if len(errors) > 20 else []))
         )
-    sequence_integer = np.zeros((len(table), max_length), dtype=np.int64)
-    for row, tokens in enumerate(encoded):
-        sequence_integer[row, : len(tokens)] = tokens
     return pd.DataFrame(
         {
-            "sequence_integer": list(sequence_integer),
+            "sequence_integer": list(pack_sequences(encoded, max_length).astype(np.int64)),
             "precursor_charge": table["precursor_charge"].astype(int),
             "collision_energy": table["collision_energy"].astype(float),
         }
@@ -80,9 +78,13 @@ class IntensityPredictor:
     @torch.inference_mode()
     def predict(self, peptides: pd.DataFrame, show_progress: bool = False):
         """Return ``(intensities, fragment_mz)``, each (peptides, 174); -1 marks impossible ions."""
-        n_slots = self.model.config.num_ion_slots
-        intensities = np.full((len(peptides), n_slots), -1.0, dtype=np.float32)
-        fragment_mz = np.zeros((len(peptides), n_slots), dtype=np.float32)
+        intensities = np.full((len(peptides), self.model.config.num_ion_slots), -1.0, np.float32)
+        # The ladder is batched, so every peptide's fragment m/z comes in one call.
+        fragment_mz, _, _ = prosit_fragment_ladder(
+            torch.from_numpy(np.stack(peptides["sequence_integer"].to_list())),
+            torch.as_tensor(peptides["precursor_charge"].to_numpy()),
+            self.model.config.max_fragment_charge,
+        )
         # Batch peptides of similar length together to limit padding.
         lengths = [int((sequence > 0).sum()) for sequence in peptides["sequence_integer"]]
         order = sorted(range(len(peptides)), key=lengths.__getitem__)
@@ -102,14 +104,8 @@ class IntensityPredictor:
                 batch = {key: value.to(self.device) for key, value in batch.items()}
                 output = self.model(**batch)
                 intensities[rows] = output.intensities.float().cpu().numpy()
-                mz, _, _ = prosit_fragment_ladder(
-                    torch.stack([torch.as_tensor(f["sequence_integer"]) for f in features]),
-                    torch.as_tensor([int(f["precursor_charge"]) for f in features]),
-                    self.model.config.max_fragment_charge,
-                )
-                fragment_mz[rows] = mz.numpy()
                 bar.update(len(rows))
-        return intensities, fragment_mz
+        return intensities, fragment_mz.numpy()
 
 
 def fragment_annotations(n_slots: int, max_fragment_charge: int):

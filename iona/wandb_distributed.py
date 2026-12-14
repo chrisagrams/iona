@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import os
 import socket
+from collections.abc import Generator
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 import wandb
@@ -74,3 +77,41 @@ def init_wandb_run(
         config=run_config,
         settings=settings,
     )
+
+
+@contextmanager
+def finetune_wandb_run(
+    *,
+    project: str | None,
+    entity: str | None,
+    run_name: str,
+    output_dir: Path,
+    config: dict[str, Any],
+) -> Generator[wandb.Run | None]:
+    """Point Trainer's W&B reporting at ``project`` and hold this node's run open.
+
+    Yields None when ``project`` is unset and on every rank but each node's local
+    rank 0. The run is marked failed if the body raises, and finished otherwise.
+    """
+    if not project:
+        yield None
+        return
+    os.environ.setdefault("WANDB_PROJECT", project)
+    os.environ.setdefault("WANDB_DIR", str(output_dir))
+    if entity:
+        os.environ.setdefault("WANDB_ENTITY", entity)
+    run = init_wandb_run(project=project, run_name=run_name, entity=entity, config={})
+    if run is not None:
+        # A resumed job reattaches to the same run; its stored config comes back
+        # JSON-round-tripped (e.g. int keys as strings), so allow value changes.
+        run.config.update(config, allow_val_change=True)
+    try:
+        yield run
+    except BaseException:
+        if run is not None:
+            run.finish(exit_code=1)
+            run = None
+        raise
+    finally:
+        if run is not None:
+            run.finish()

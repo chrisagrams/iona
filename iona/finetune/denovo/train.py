@@ -5,7 +5,6 @@ Trains on MassIVE-KB and evaluates on nine-species. Watch `eval_peptide_recall`,
 
 from __future__ import annotations
 
-import os
 import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -19,7 +18,7 @@ from iona.finetune.denovo.trainer import DenovoTrainer
 from iona.modeling_iona import IonaForDenovo, IonaForPreTraining
 from iona.processing_iona import IonaDataCollatorForDenovo, IonaProcessor
 from iona.tokenization_iona import IonaPeptideTokenizer
-from iona.wandb_distributed import init_wandb_run
+from iona.wandb_distributed import finetune_wandb_run
 
 
 @dataclass
@@ -132,11 +131,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     out_dir = Path(training_args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    if training_args.wandb_project:
-        os.environ.setdefault("WANDB_PROJECT", training_args.wandb_project)
-        os.environ.setdefault("WANDB_DIR", str(out_dir))
-    if training_args.wandb_entity:
-        os.environ.setdefault("WANDB_ENTITY", training_args.wandb_entity)
     set_seed(training_args.seed)
     # The collator builds the model inputs; the loss needs only `labels`.
     training_args.remove_unused_columns = False
@@ -150,19 +144,17 @@ def main(argv: list[str] | None = None) -> int:
     tokenizer = IonaPeptideTokenizer()
     model = build_denovo_model(model_args, tokenizer)
 
-    wandb_run = None
-    if training_args.wandb_project:
-        wandb_run = init_wandb_run(
-            project=training_args.wandb_project,
-            run_name=training_args.run_name,
-            entity=training_args.wandb_entity,
-            config={
-                "model": asdict(model_args),
-                "data": asdict(data_args),
-                "training": training_args.to_dict(),
-            },
-        )
-    try:
+    with finetune_wandb_run(
+        project=training_args.wandb_project,
+        entity=training_args.wandb_entity,
+        run_name=training_args.run_name or out_dir.name,
+        output_dir=out_dir,
+        config={
+            "model": asdict(model_args),
+            "data": asdict(data_args),
+            "training": training_args.to_dict(),
+        },
+    ):
         if training_args.process_index == 0:
             total = sum(p.numel() for p in model.parameters())
             trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
@@ -209,15 +201,6 @@ def main(argv: list[str] | None = None) -> int:
             processor.save_pretrained(str(out_dir / "final"))
             print(f"[denovo] saved to {out_dir / 'final'}", flush=True)
         return 0
-    except BaseException:
-        # Mark the W&B run as failed rather than finished.
-        if wandb_run is not None:
-            wandb_run.finish(exit_code=1)
-            wandb_run = None
-        raise
-    finally:
-        if wandb_run is not None:
-            wandb_run.finish()
 
 
 if __name__ == "__main__":
