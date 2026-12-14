@@ -1,4 +1,4 @@
-"""Ion-budget Trainer, validation metrics and test-split evaluation for intensity fine-tuning."""
+"""Ion-budget Trainer and spectral-angle metric for intensity fine-tuning."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from torch.utils.data import DataLoader
 from transformers import EvalPrediction, Trainer
 
 from iona.denoising import PeakBudgetBatchSampler
-from iona.finetune.intensity.data import IonaIntensityProcessor, PrositIntensityDataset
+from iona.finetune.intensity.data import PrositIntensityDataset
 from iona.modeling_iona import IonaForIntensityPrediction, masked_spectral_angle
 
 
@@ -90,82 +90,24 @@ class IntensityTrainer(Trainer):
         return super().get_eval_dataloader(eval_dataset)
 
 
-def summarize_spectral_angles(angles: np.ndarray, charges: np.ndarray, prefix: str) -> dict:
-    """Mean/median angle overall and median per precursor charge."""
-    metrics = {
-        f"{prefix}spectral_angle_mean": float(angles.mean()),
-        f"{prefix}spectral_angle_median": float(np.median(angles)),
-        f"{prefix}n": int(len(angles)),
-    }
-    for charge in np.unique(charges):
-        selected = angles[charges == charge]
-        metrics[f"{prefix}spectral_angle_median_charge_{int(charge)}"] = float(np.median(selected))
-        metrics[f"{prefix}n_charge_{int(charge)}"] = int(len(selected))
-    return metrics
+class SpectralAngleMetric:
+    """Mean and median spectral angle, accumulated batch by batch (``batch_eval_metrics``)."""
 
+    def __init__(self):
+        self.angles: list[torch.Tensor] = []
 
-def _scored(labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    scored = labels >= 0
-    return scored, (labels.clamp_min(0.0) * scored).sum(dim=-1) > 0
-
-
-def intensity_metrics(prediction: EvalPrediction) -> dict[str, float]:
-    """Trainer metrics on an in-memory validation subset."""
-    predicted = torch.as_tensor(np.asarray(prediction.predictions))
-    labels = torch.as_tensor(np.asarray(prediction.label_ids))
-    scored, has_signal = _scored(labels)
-    angles = masked_spectral_angle(predicted.clamp_min(0.0), labels, scored & (predicted >= 0))
-    angles = angles[has_signal].numpy()
-    return {
-        "spectral_angle_mean": float(angles.mean()),
-        "spectral_angle_median": float(np.median(angles)),
-    }
-
-
-@torch.no_grad()
-def evaluate_split(
-    model: IonaForIntensityPrediction,
-    dataset: PrositIntensityDataset,
-    processor: IonaIntensityProcessor,
-    *,
-    ion_pair_budget: int,
-    num_workers: int,
-    autocast_dtype: torch.dtype | None,
-) -> dict[str, np.ndarray]:
-    """Stream a split through the model and the input prior, keeping only angles."""
-    model.eval()
-    device = next(model.parameters()).device
-    loader = DataLoader(
-        dataset,
-        batch_sampler=PeakBudgetBatchSampler(dataset.ion_counts(), ion_pair_budget, seed=0),
-        num_workers=num_workers,
-        collate_fn=processor,
-    )
-    intensity_prior = torch.from_numpy(processor.intensity_prior).float().to(device)
-    model_angles, prior_angles, charges = [], [], []
-    for batch in loader:
-        batch = {name: values.to(device, non_blocking=True) for name, values in batch.items()}
-        labels = batch.pop("labels")
-        with torch.autocast(device.type, dtype=autocast_dtype, enabled=autocast_dtype is not None):
-            predicted = model(**batch).intensities
-        scored, has_signal = _scored(labels)
-        valid = predicted >= 0
-        charge = batch["precursor_charge"]
-        prior = intensity_prior[charge - 1, batch["peptide_length"] - 1]
-        model_angles.append(masked_spectral_angle(predicted, labels, scored & valid)[has_signal])
-        prior_angles.append(masked_spectral_angle(prior, labels, scored & valid)[has_signal])
-        charges.append(charge[has_signal])
-    return {
-        "model": torch.cat(model_angles).cpu().numpy(),
-        "prior": torch.cat(prior_angles).cpu().numpy(),
-        "charge": torch.cat(charges).cpu().numpy(),
-    }
-
-
-def gather_arrays(parts: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
-    """Concatenate each process's evaluation arrays (identity when not distributed)."""
-    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
-        return parts
-    gathered: list[dict[str, np.ndarray] | None] = [None] * torch.distributed.get_world_size()
-    torch.distributed.all_gather_object(gathered, parts)
-    return {name: np.concatenate([cast(dict, part)[name] for part in gathered]) for name in parts}
+    def __call__(self, prediction: EvalPrediction, compute_result: bool) -> dict[str, float]:
+        predicted = torch.as_tensor(prediction.predictions).float()
+        labels = torch.as_tensor(prediction.label_ids).float()
+        scored = labels >= 0
+        has_signal = (labels.clamp_min(0.0) * scored).sum(dim=-1) > 0
+        angles = masked_spectral_angle(predicted.clamp_min(0.0), labels, scored & (predicted >= 0))
+        self.angles.append(angles[has_signal].cpu())
+        if not compute_result:
+            return {}
+        angles = torch.cat(self.angles).numpy()
+        self.angles = []
+        return {
+            "spectral_angle_mean": float(angles.mean()),
+            "spectral_angle_median": float(np.median(angles)),
+        }

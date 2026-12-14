@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import json
 import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import cast
 
-import torch
 from transformers import HfArgumentParser, TrainingArguments, set_seed
 
 from iona.callbacks import WalltimeCheckpointCallback
@@ -20,10 +18,7 @@ from iona.finetune.intensity.data import (
 )
 from iona.finetune.intensity.trainer import (
     IntensityTrainer,
-    evaluate_split,
-    gather_arrays,
-    intensity_metrics,
-    summarize_spectral_angles,
+    SpectralAngleMetric,
 )
 from iona.modeling_iona import IonaForIntensityPrediction, IonaForPreTraining, IonaModel
 from iona.wandb_distributed import init_wandb_run
@@ -88,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
     # The processor builds the model inputs; the loss needs only `labels`.
     training_args.remove_unused_columns = False
     training_args.label_names = ["labels"]
+    # Score each batch as it comes instead of holding every prediction of the test split.
+    training_args.batch_eval_metrics = True
     # Checkpointing recomputes encoder activations, which only a trained encoder has.
     training_args.gradient_checkpointing = (
         training_args.gradient_checkpointing and not model_args.freeze_encoder
@@ -114,7 +111,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_val_change=True,
         )
     try:
-        return train_and_evaluate(model_args, data_args, training_args, wandb_run)
+        return train_and_evaluate(model_args, data_args, training_args)
     except BaseException:
         # Mark the W&B run as failed rather than finished.
         if wandb_run is not None:
@@ -130,10 +127,8 @@ def train_and_evaluate(
     model_args: IntensityModelArguments,
     data_args: IntensityDataArguments,
     training_args: IntensityTrainingArguments,
-    wandb_run,
 ) -> int:
     seed = training_args.seed
-    out_dir = Path(training_args.output_dir)
     encoder = load_encoder(model_args)
     config = IonaIntensityPredictionConfig(
         encoder=cast(IonaConfig, encoder.config),
@@ -171,7 +166,7 @@ def train_and_evaluate(
         eval_dataset=validation,
         data_collator=processor,
         processing_class=processor,
-        compute_metrics=intensity_metrics,
+        compute_metrics=SpectralAngleMetric(),
         ion_pair_budget=data_args.ion_pair_budget,
         ion_budget=data_args.ion_budget,
         encoder_learning_rate=(
@@ -190,32 +185,9 @@ def train_and_evaluate(
         return 0
     trainer.save_model()
 
-    # Each process scores its own slice of the test split; rank 0 reports.
-    accelerator = trainer.accelerator
-    angles = gather_arrays(
-        evaluate_split(
-            model,
-            test.shard(accelerator.process_index, accelerator.num_processes),
-            processor,
-            ion_pair_budget=data_args.ion_pair_budget,
-            num_workers=training_args.dataloader_num_workers,
-            autocast_dtype=torch.bfloat16 if training_args.bf16 else None,
-        )
-    )
-    if not trainer.is_world_process_zero():
-        return 0
-    metrics = {
-        **summarize_spectral_angles(angles["model"], angles["charge"], "test/"),
-        **summarize_spectral_angles(angles["prior"], angles["charge"], "test/prior_"),
-    }
-    metrics["checkpoint"] = model_args.pretrained_path
-    metrics["world_size"] = accelerator.num_processes
-    print(json.dumps(metrics, indent=2))
-    (out_dir / "test_metrics.json").write_text(json.dumps(metrics, indent=2))
-    if wandb_run is not None:
-        numeric = {k: v for k, v in metrics.items() if isinstance(v, (int, float))}
-        wandb_run.log({**numeric, "train/global_step": trainer.state.global_step})
-        wandb_run.summary.update(numeric)
+    metrics = trainer.evaluate(eval_dataset=test, metric_key_prefix="test")
+    trainer.log_metrics("test", metrics)
+    trainer.save_metrics("test", metrics)
     return 0
 
 

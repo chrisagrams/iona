@@ -239,12 +239,6 @@ class PrositIntensityDataset(Dataset):
         chosen = np.random.default_rng(seed).choice(self.indices, n_rows, replace=False)
         return PrositIntensityDataset(self.table, chosen)
 
-    def shard(self, index: int, count: int) -> PrositIntensityDataset:
-        """Return every ``count``-th spectrum starting at ``index``."""
-        if count == 1:
-            return self
-        return PrositIntensityDataset(self.table, self.indices[index::count])
-
 
 def fit_intensity_prior(
     dataset: PrositIntensityDataset,
