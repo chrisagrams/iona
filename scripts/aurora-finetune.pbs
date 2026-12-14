@@ -30,7 +30,7 @@ CHECKPOINT_DIR=${CHECKPOINT_DIR:-$DAOS_ROOT/checkpoints}
 HF_HOME=${HF_HOME:-$DAOS_ROOT/hf-cache}
 DATASET_CACHE_DIR=${DATASET_CACHE_DIR:-$HF_HOME/datasets}
 PREPROCESSED_DATASET_DIR=${PREPROCESSED_DATASET_DIR:-$DATASET_CACHE_DIR/denovo-preprocessed}
-if [[ $MODULE == iona.finetune_denovo && ! -d $PREPROCESSED_DATASET_DIR ]]; then
+if [[ $MODULE == iona.finetune.denovo && ! -d $PREPROCESSED_DATASET_DIR ]]; then
     echo "preprocessed dataset not found: $PREPROCESSED_DATASET_DIR" >&2
     exit 2
 fi
@@ -234,7 +234,7 @@ TRAIN_ARGS=(
     --gradient_accumulation_steps "$GRADIENT_ACCUMULATION_STEPS"
     --ddp_backend xccl
 )
-if [[ $MODULE == iona.finetune_denovo ]]; then
+if [[ $MODULE == iona.finetune.denovo ]]; then
     TRAIN_ARGS+=(--preprocessed_dataset_dir "$PREPROCESSED_DATASET_DIR")
 fi
 if [[ -n ${PRETRAINED_PATH:-} ]]; then
