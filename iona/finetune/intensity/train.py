@@ -1,20 +1,4 @@
-"""Train a Prosit-style fragment-intensity head on a pretrained Iona encoder.
-
-Data are the Prosit 2020 HCD splits (figshare article 12937092), converted once by
-``scripts/convert_prosit_hdf5.py`` into memory-mapped ``.npy`` arrays under ``--data_dir``.
-Training batches are built by ion budget (``--ion_pair_budget``/``--ion_budget``), so
-``--per_device_train_batch_size`` is ignored. Watch ``eval_spectral_angle_median``; the
-holdout is scored once, after the last step, into ``holdout_metrics.json``.
-
-    python -m iona.finetune.intensity \
-        --args_file configs/finetune/intensity-prosit-200m/training.args
-
-The encoder is frozen by default; ``--freeze_encoder false`` fine-tunes it at its own
-``--encoder_learning_rate``. Two controls make the headline number interpretable:
-``--random_init true`` uses an untrained encoder of the same shape, and
-``--use_encoder_states false`` drops the encoder states so the head sees only Prosit's
-metadata.
-"""
+"""Train a Prosit-style fragment-intensity head on a pretrained Iona encoder."""
 
 from __future__ import annotations
 
@@ -24,17 +8,15 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import cast
 
-import numpy as np
 import torch
 from transformers import HfArgumentParser, TrainingArguments, set_seed
 
 from iona.callbacks import WalltimeCheckpointCallback
 from iona.configuration_iona import IonaConfig, IonaIntensityPredictionConfig
 from iona.finetune.intensity.data import (
-    SPLITS,
     IonaIntensityProcessor,
-    PrositIntensityDataset,
     fit_intensity_prior,
+    load_prosit_splits,
 )
 from iona.finetune.intensity.trainer import (
     IntensityTrainer,
@@ -60,11 +42,11 @@ class IntensityModelArguments:
 
 @dataclass
 class IntensityDataArguments:
-    data_dir: str
+    dataset_repo: str = "Wilhelmlab/Prosit-2020-HCD"
     max_train_samples: int | None = None
     prior_samples: int = 2_000_000
     eval_samples: int = 50_000
-    max_holdout_samples: int | None = None
+    max_test_samples: int | None = None
     # Max padded ions^2 summed over a training batch; bounds the attention-bias memory.
     ion_pair_budget: int = 2**21
     # Also cap padded ions (spectra x longest) per batch; needed when fine-tuning the encoder.
@@ -128,7 +110,6 @@ def main(argv: list[str] | None = None) -> int:
             {
                 "model_args": asdict(model_args),
                 "data": asdict(data_args),
-                "training": training_args.to_dict(),
             },
             allow_val_change=True,
         )
@@ -152,13 +133,7 @@ def train_and_evaluate(
     wandb_run,
 ) -> int:
     seed = training_args.seed
-    data_dir = Path(data_args.data_dir)
     out_dir = Path(training_args.output_dir)
-    data = {split: PrositIntensityDataset(data_dir / split) for split in SPLITS}
-    train = data["train"].subset(data_args.max_train_samples, seed)
-    validation = data["val"].subset(data_args.eval_samples, seed)
-    holdout = data["holdout"].subset(data_args.max_holdout_samples, seed)
-
     encoder = load_encoder(model_args)
     config = IonaIntensityPredictionConfig(
         encoder=cast(IonaConfig, encoder.config),
@@ -166,6 +141,12 @@ def train_and_evaluate(
         head_dropout=model_args.head_dropout,
         use_encoder_states=model_args.use_encoder_states,
     )
+    # Rank 0 downloads and encodes the splits; the other ranks then read its cache.
+    with training_args.main_process_first(local=False, desc="Prosit data"):
+        data = load_prosit_splits(data_args.dataset_repo, config)
+    train = data["train"].subset(data_args.max_train_samples, seed)
+    validation = data["val"].subset(data_args.eval_samples, seed)
+    test = data["test"].subset(data_args.max_test_samples, seed)
     model = IonaForIntensityPrediction(
         config, encoder=encoder, freeze_encoder=model_args.freeze_encoder
     )
@@ -181,15 +162,6 @@ def train_and_evaluate(
             f"encoder from {origin}; freeze_encoder={model_args.freeze_encoder}; "
             f"use_encoder_states={model_args.use_encoder_states}",
             flush=True,
-        )
-    if wandb_run is not None:
-        wandb_run.config.update(
-            {
-                "model": config.to_dict(),
-                "trainable_parameters": trainable,
-                "splits": {"train": len(train), "val": len(validation), "holdout": len(holdout)},
-            },
-            allow_val_change=True,
         )
 
     trainer = IntensityTrainer(
@@ -212,18 +184,18 @@ def train_and_evaluate(
     # Trainer.train() does not read args.resume_from_checkpoint on its own.
     trainer.train(resume_from_checkpoint=training_args.resume_from_checkpoint)
     if trainer.state.global_step < trainer.state.max_steps:
-        # Stopped at the walltime margin after saving a checkpoint; the holdout
+        # Stopped at the walltime margin after saving a checkpoint; the test
         # pass would not fit, so resume and evaluate in the next job.
         print(f"stopped early at step {trainer.state.global_step}; resume to finish")
         return 0
     trainer.save_model()
 
-    # Each process scores its own slice of the holdout; rank 0 reports.
+    # Each process scores its own slice of the test split; rank 0 reports.
     accelerator = trainer.accelerator
     angles = gather_arrays(
         evaluate_split(
             model,
-            holdout.shard(accelerator.process_index, accelerator.num_processes),
+            test.shard(accelerator.process_index, accelerator.num_processes),
             processor,
             ion_pair_budget=data_args.ion_pair_budget,
             num_workers=training_args.dataloader_num_workers,
@@ -233,15 +205,13 @@ def train_and_evaluate(
     if not trainer.is_world_process_zero():
         return 0
     metrics = {
-        **summarize_spectral_angles(angles["model"], angles["charge"], "holdout/"),
-        **summarize_spectral_angles(angles["prior"], angles["charge"], "holdout/prior_"),
+        **summarize_spectral_angles(angles["model"], angles["charge"], "test/"),
+        **summarize_spectral_angles(angles["prior"], angles["charge"], "test/prior_"),
     }
-    prosit = np.load(data_dir / "holdout" / "prosit_spectral_angle.npy", mmap_mode="r")
-    metrics["holdout/prosit_rnn_spectral_angle_median"] = float(np.median(prosit[holdout.indices]))
     metrics["checkpoint"] = model_args.pretrained_path
     metrics["world_size"] = accelerator.num_processes
     print(json.dumps(metrics, indent=2))
-    (out_dir / "holdout_metrics.json").write_text(json.dumps(metrics, indent=2))
+    (out_dir / "test_metrics.json").write_text(json.dumps(metrics, indent=2))
     if wandb_run is not None:
         numeric = {k: v for k, v in metrics.items() if isinstance(v, (int, float))}
         wandb_run.log({**numeric, "train/global_step": trainer.state.global_step})

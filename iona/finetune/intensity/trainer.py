@@ -1,4 +1,4 @@
-"""Ion-budget Trainer, validation metrics and holdout evaluation for intensity fine-tuning."""
+"""Ion-budget Trainer, validation metrics and test-split evaluation for intensity fine-tuning."""
 
 from __future__ import annotations
 

@@ -1,13 +1,10 @@
-"""Prosit fragment-intensity data: the ion ladder, input processor, dataset and prior.
-
-Data are the Prosit 2020 HCD splits (figshare article 12937092), converted once
-by ``scripts/convert_prosit_hdf5.py`` into memory-mapped ``.npy`` arrays.
-"""
+"""Prosit fragment-intensity data: the ion ladder, input processor, dataset and prior."""
 
 from __future__ import annotations
 
-from pathlib import Path
+import re
 
+import datasets
 import numpy as np
 import torch
 from torch.utils.data import Dataset
@@ -15,8 +12,30 @@ from transformers import FeatureExtractionMixin
 
 from iona.chemistry import PROSIT_RESIDUE_MASSES, PROTON_MASS, WATER_MASS
 from iona.configuration_iona import IonaIntensityPredictionConfig
+from iona.data import normalize_annotation
+from iona.tokenization_iona import TOKEN_PATTERN
 
-SPLITS = ("train", "val", "holdout")
+# Prosit's integer alphabet; 0 is padding and C is always carbamidomethylated.
+PROSIT_ALPHABET = {residue: index for index, residue in enumerate("ACDEFGHIKLMNPQRSTVWY", 1)}
+PROSIT_ALPHABET.update({"C[+57.021]": PROSIT_ALPHABET["C"], "M[+15.995]": 21})
+
+
+def encode_peptide(peptide: str, max_length: int) -> list[int]:
+    """Prosit integer encoding of one peptide; raises ValueError if the model cannot take it."""
+    try:
+        normalized = normalize_annotation(peptide.replace("M(ox)", "M[+15.995]"))
+    except ValueError as error:
+        raise ValueError(f"peptide {peptide!r}: {error}") from None
+    tokens = re.findall(TOKEN_PATTERN, normalized)
+    unsupported = sorted({token for token in tokens if token not in PROSIT_ALPHABET})
+    if unsupported:
+        raise ValueError(
+            f"peptide {peptide!r}: {', '.join(unsupported)} not supported; "
+            "only carbamidomethyl C and oxidized M are, as in Prosit"
+        )
+    if not 2 <= len(tokens) <= max_length:
+        raise ValueError(f"peptide {peptide!r}: length {len(tokens)} is outside 2-{max_length}")
+    return [PROSIT_ALPHABET[token] for token in tokens]
 
 
 def prosit_fragment_ladder(
@@ -121,44 +140,93 @@ class IonaIntensityProcessor(FeatureExtractionMixin):
         return batch
 
 
-class PrositIntensityDataset(Dataset):
-    """Memory-mapped Prosit split, optionally restricted to a row subset."""
+def encode_prosit_rows(batch: dict, max_length: int) -> dict[str, np.ndarray]:
+    """Hub rows -> integer sequence, precursor charge, collision energy and intensities."""
+    peptides, inverse = np.unique(batch["modified_sequence"], return_inverse=True)
+    sequence_integer = np.zeros((len(peptides), max_length), dtype=np.int8)
+    for row, peptide in enumerate(peptides):
+        # The Hub spells unmodified termini as "[]-" and "-[]".
+        match = re.match(r"^\[\]-(.*)-\[\]$", peptide)
+        tokens = encode_peptide(match.group(1) if match else peptide, max_length)
+        sequence_integer[row, : len(tokens)] = tokens
+    return {
+        "sequence_integer": sequence_integer[inverse.reshape(-1)],
+        "precursor_charge": np.argmax(batch["precursor_charge_onehot"], axis=1) + 1,
+        "collision_energy": batch["collision_energy_aligned_normed"],
+        "intensities": batch["intensities_raw"],
+    }
 
-    def __init__(self, directory: Path | str, indices: np.ndarray | None = None):
-        directory = Path(directory)
-        self.sequence_integer = np.load(directory / "sequence_integer.npy", mmap_mode="r")
-        self.precursor_charge = np.load(directory / "precursor_charge.npy", mmap_mode="r")
-        self.collision_energy = np.load(directory / "collision_energy.npy", mmap_mode="r")
-        self.intensities = np.load(directory / "intensities.npy", mmap_mode="r")
-        self.indices = np.arange(len(self.intensities)) if indices is None else np.sort(indices)
+
+def load_prosit_splits(
+    repo: str, config: IonaIntensityPredictionConfig
+) -> dict[str, PrositIntensityDataset]:
+    """Load the Hub splits, encoded once into the ``datasets`` cache."""
+    features = datasets.Features(
+        {
+            "sequence_integer": datasets.Sequence(
+                datasets.Value("int8"), length=config.max_sequence_length
+            ),
+            "precursor_charge": datasets.Value("int8"),
+            "collision_energy": datasets.Value("float32"),
+            "intensities": datasets.Sequence(
+                datasets.Value("float32"), length=config.num_ion_slots
+            ),
+        }
+    )
+    columns = [
+        "modified_sequence",
+        "precursor_charge_onehot",
+        "collision_energy_aligned_normed",
+        "intensities_raw",
+    ]
+    hub = datasets.load_dataset(repo, columns=columns).with_format("numpy")
+    encoded = hub.map(
+        encode_prosit_rows,
+        batched=True,
+        batch_size=10_000,
+        remove_columns=columns,
+        features=features,
+        fn_kwargs={"max_length": config.max_sequence_length},
+        desc="Encoding Prosit peptides",
+    )
+    return {name: PrositIntensityDataset(split) for name, split in encoded.items()}
+
+
+class PrositIntensityDataset(Dataset):
+    """An encoded Prosit split, optionally restricted to a row subset."""
+
+    def __init__(self, table: datasets.Dataset, indices: np.ndarray | None = None):
+        self.table = table.with_format("numpy")
+        self.indices = np.arange(len(table)) if indices is None else np.sort(indices)
 
     def __len__(self) -> int:
         return len(self.indices)
 
+    def rows(self, rows: np.ndarray, columns: list[str]) -> dict[str, np.ndarray]:
+        """The given columns of the given table rows, in row order."""
+        return self.table.select_columns(columns)[rows]
+
     def ion_counts(self) -> list[int]:
         """Possible b/y ions per spectrum: the encoder's sequence length."""
-        length = (self.sequence_integer[self.indices] > 0).sum(axis=1)
-        charge = np.minimum(self.precursor_charge[self.indices], 3)
+        rows = self.rows(self.indices, ["sequence_integer", "precursor_charge"])
+        length = (rows["sequence_integer"] > 0).sum(axis=1)
+        charge = np.minimum(rows["precursor_charge"], 3)
         return ((length - 1) * 2 * charge).tolist()
 
     def __getitem__(self, index: int) -> dict[str, torch.Tensor]:
         return self.__getitems__([index])[0]
 
     def __getitems__(self, indices: list[int]) -> list[dict[str, torch.Tensor]]:
-        # Read whole batches in row order; memory-mapped fancy indexing is one
-        # pass over the pages instead of one seek per spectrum.
+        # Read whole batches in row order: one pass over the cache instead of one
+        # seek per spectrum.
         rows = self.indices[np.asarray(indices)]
         order = np.argsort(rows)
-        sorted_rows = rows[order]
+        table = self.table[rows[order]]
         batch = {
-            "sequence_integer": torch.from_numpy(
-                self.sequence_integer[sorted_rows].astype(np.int64)
-            ),
-            "precursor_charge": torch.from_numpy(
-                self.precursor_charge[sorted_rows].astype(np.int64)
-            ),
-            "collision_energy": torch.from_numpy(self.collision_energy[sorted_rows].copy()),
-            "labels": torch.from_numpy(self.intensities[sorted_rows].copy()),
+            "sequence_integer": torch.from_numpy(table["sequence_integer"].astype(np.int64)),
+            "precursor_charge": torch.from_numpy(table["precursor_charge"].astype(np.int64)),
+            "collision_energy": torch.from_numpy(table["collision_energy"]),
+            "labels": torch.from_numpy(table["intensities"]),
         }
         restore = np.empty_like(order)
         restore[order] = np.arange(len(order))
@@ -169,19 +237,13 @@ class PrositIntensityDataset(Dataset):
         if n_rows is None or n_rows >= len(self):
             return self
         chosen = np.random.default_rng(seed).choice(self.indices, n_rows, replace=False)
-        subset = object.__new__(PrositIntensityDataset)
-        subset.__dict__.update(self.__dict__)
-        subset.indices = np.sort(chosen)
-        return subset
+        return PrositIntensityDataset(self.table, chosen)
 
     def shard(self, index: int, count: int) -> PrositIntensityDataset:
         """Return every ``count``-th spectrum starting at ``index``."""
         if count == 1:
             return self
-        shard = object.__new__(PrositIntensityDataset)
-        shard.__dict__.update(self.__dict__)
-        shard.indices = self.indices[index::count]
-        return shard
+        return PrositIntensityDataset(self.table, self.indices[index::count])
 
 
 def fit_intensity_prior(
@@ -199,10 +261,13 @@ def fit_intensity_prior(
     sums = np.zeros(shape)
     counts = np.zeros(shape)
     for start in range(0, len(dataset), batch_size):
-        rows = dataset.indices[start : start + batch_size]
-        intensities = dataset.intensities[rows].astype(np.float64)
-        charge = dataset.precursor_charge[rows].astype(np.int64) - 1
-        length = (dataset.sequence_integer[rows] > 0).sum(axis=1) - 1
+        rows = dataset.rows(
+            dataset.indices[start : start + batch_size],
+            ["sequence_integer", "precursor_charge", "intensities"],
+        )
+        intensities = rows["intensities"].astype(np.float64)
+        charge = rows["precursor_charge"].astype(np.int64) - 1
+        length = (rows["sequence_integer"] > 0).sum(axis=1) - 1
         scored = intensities >= 0
         peak = np.where(scored, intensities, 0.0).max(axis=1, keepdims=True)
         keep = peak[:, 0] > 0

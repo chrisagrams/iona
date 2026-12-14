@@ -1,29 +1,9 @@
-"""Predict fragment-ion intensities for peptides with a trained ``IonaForIntensityPrediction``.
-
-Takes Prosit's input CSV, one row per precursor:
-
-    modified_sequence,collision_energy,precursor_charge
-    PEPTIDEK,25,2
-    M(ox)CPEPTIDER,30,3
-
-Cysteine is always carbamidomethylated and ``M(ox)`` is oxidized methionine, as in
-Prosit. MassIVE-KB (``M[+15.995]``), ProForma (``M[UNIMOD:35]``) and Casanovo
-(``M+15.995``) spellings of the same two modifications are accepted too. Collision
-energy is normalized collision energy (NCE) in percent, divided by 100 as Prosit does.
-
-Writes a spectral library twice, in Prosit's two formats: ``PREFIX.msp`` and a
-Spectronaut-style ``PREFIX.csv`` with one row per fragment ion. Intensities are
-relative to the most intense ion of each spectrum. iRT is not predicted.
-
-Example:
-    iona-intensity peptides.csv --checkpoint runs/intensity-200m/final --output library
-"""
+"""Predict fragment-ion intensities for peptides with a trained ``IonaForIntensityPrediction``."""
 
 from __future__ import annotations
 
 import argparse
 import logging
-import re
 import sys
 from itertools import batched
 from pathlib import Path
@@ -35,61 +15,23 @@ from accelerate import PartialState
 from tqdm.auto import tqdm
 
 from iona.chemistry import PROSIT_RESIDUE_MASSES, PROTON_MASS, WATER_MASS
-from iona.data import normalize_annotation
-from iona.finetune.intensity.data import IonaIntensityProcessor, prosit_fragment_ladder
+from iona.finetune.intensity.data import (
+    PROSIT_ALPHABET,
+    IonaIntensityProcessor,
+    encode_peptide,
+    prosit_fragment_ladder,
+)
 from iona.modeling_iona import IonaForIntensityPrediction
 from iona.predict_denovo import resolve_device
-from iona.tokenization_iona import TOKEN_PATTERN
 
 logger = logging.getLogger(__name__)
-
-INPUT_COLUMNS = ("modified_sequence", "collision_energy", "precursor_charge")
-CSV_COLUMNS = [
-    "RelativeIntensity",
-    "FragmentMz",
-    "ModifiedPeptide",
-    "LabeledPeptide",
-    "StrippedPeptide",
-    "PrecursorCharge",
-    "PrecursorMz",
-    "CollisionEnergy",
-    "FragmentNumber",
-    "FragmentType",
-    "FragmentCharge",
-    "FragmentLossType",
-]
-
-# Prosit's integer alphabet; 0 is padding and C is always carbamidomethylated.
-PROSIT_ALPHABET = {residue: index for index, residue in enumerate("ACDEFGHIKLMNPQRSTVWY", 1)}
-PROSIT_ALPHABET.update({"C[+57.021]": PROSIT_ALPHABET["C"], "M[+15.995]": 21})
-PROSIT_TOKENS = {index: residue for residue, index in PROSIT_ALPHABET.items() if len(residue) == 1}
-PROSIT_TOKENS[21] = "M(ox)"
-SPECTRONAUT_TOKENS = {"C": "C[Carbamidomethyl (C)]", "M(ox)": "M[Oxidation (M)]"}
-ION_TYPES = "yb"
-
-
-def encode_peptide(peptide: str, max_length: int) -> list[int]:
-    """Prosit integer encoding of one peptide; raises ValueError if the model cannot take it."""
-    try:
-        normalized = normalize_annotation(peptide.replace("M(ox)", "M[+15.995]"))
-    except ValueError as error:
-        raise ValueError(f"peptide {peptide!r}: {error}") from None
-    tokens = re.findall(TOKEN_PATTERN, normalized)
-    unsupported = sorted({token for token in tokens if token not in PROSIT_ALPHABET})
-    if unsupported:
-        raise ValueError(
-            f"peptide {peptide!r}: {', '.join(unsupported)} not supported; "
-            "only carbamidomethyl C and oxidized M are, as in Prosit"
-        )
-    if not 2 <= len(tokens) <= max_length:
-        raise ValueError(f"peptide {peptide!r}: length {len(tokens)} is outside 2-{max_length}")
-    return [PROSIT_ALPHABET[token] for token in tokens]
 
 
 def read_peptides(path: Path, max_length: int, max_charge: int) -> pd.DataFrame:
     """Read and validate Prosit's input CSV."""
     table = pd.read_csv(path)
-    missing = [column for column in INPUT_COLUMNS if column not in table.columns]
+    required = ("modified_sequence", "collision_energy", "precursor_charge")
+    missing = [column for column in required if column not in table.columns]
     if missing:
         raise ValueError(f"{path} is missing column(s) {', '.join(missing)}")
     errors = []
@@ -172,10 +114,12 @@ class IntensityPredictor:
 
 def fragment_annotations(n_slots: int, max_fragment_charge: int):
     """(type, number, charge) of each slot in Prosit's flat layout."""
+    # Prosit orders each position's slots y before b.
+    ion_types = np.array(["y", "b"])
     slots = np.arange(n_slots)
-    per_ion = len(ION_TYPES) * max_fragment_charge
+    per_ion = len(ion_types) * max_fragment_charge
     number = slots // per_ion + 1
-    ion_type = np.array(list(ION_TYPES))[(slots % per_ion) // max_fragment_charge]
+    ion_type = ion_types[(slots % per_ion) // max_fragment_charge]
     charge = slots % max_fragment_charge + 1
     return ion_type, number, charge
 
@@ -200,18 +144,19 @@ def msp_mods(sequence: list[str]) -> tuple[str, str]:
 
 def precursor_table(peptides: pd.DataFrame) -> pd.DataFrame:
     """One row per peptide: its spellings, precursor m/z, and Prosit's MSP mod fields."""
+    tokens = {index: residue for residue, index in PROSIT_ALPHABET.items() if len(residue) == 1}
+    tokens[21] = "M(ox)"
+    spectronaut = {"C": "C[Carbamidomethyl (C)]", "M(ox)": "M[Oxidation (M)]"}
     records = []
     for sequence_integer, charge, energy in zip(
         peptides["sequence_integer"], peptides["precursor_charge"], peptides["collision_energy"]
     ):
-        residues = [PROSIT_TOKENS[int(token)] for token in sequence_integer if token]
+        residues = [tokens[int(token)] for token in sequence_integer if token]
         modified = "".join(residues)
         mods, mod_string = msp_mods(residues)
         records.append(
             {
-                "ModifiedPeptide": "_"
-                + "".join(SPECTRONAUT_TOKENS.get(r, r) for r in residues)
-                + "_",
+                "ModifiedPeptide": "_" + "".join(spectronaut.get(r, r) for r in residues) + "_",
                 "LabeledPeptide": modified,
                 "StrippedPeptide": modified.replace("M(ox)", "M"),
                 "PrecursorCharge": int(charge),
@@ -248,38 +193,33 @@ def fragment_table(
 
 
 def write_msp(path: Path | str, precursors: pd.DataFrame, fragments: pd.DataFrame) -> None:
-    """Write the library in the layout of Prosit's MSP converter."""
-    charge = fragments["FragmentCharge"].astype(str)
-    peaks = (
-        (
-            fragments["FragmentMz"].map("{:.5f}".format)
-            + "\t"
-            + fragments["RelativeIntensity"].map("{:.6g}".format)
-            + '\t"'
-            + fragments["FragmentType"]
-            + fragments["FragmentNumber"].astype(str)
-            + ("^" + charge).where(fragments["FragmentCharge"] > 1, "")
-            + '/0.0ppm"'
-        ).tolist()
-        if len(fragments)
-        else []
+    """Write the library in Prosit's MSP layout: a header per spectrum, then one line per peak."""
+    charge = fragments["FragmentCharge"]
+    ion = (
+        fragments["FragmentType"]
+        + fragments["FragmentNumber"].astype(str)
+        + ("^" + charge.astype(str)).where(charge > 1, "")
     )
-    ends = np.cumsum(np.bincount(fragments["spectrum"], minlength=len(precursors)))
-    start = 0
-    with open(path, "w", encoding="utf-8") as msp:
-        for row, (precursor, end) in enumerate(zip(precursors.itertuples(index=False), ends)):
-            name, z = precursor.StrippedPeptide, precursor.PrecursorCharge
-            if row:
-                msp.write("\n")
-            msp.write(
-                f"Name: {name}/{z}\nMW: {precursor.PrecursorMz}\n"
-                f"Comment: Parent={precursor.PrecursorMz} "
-                f"Collision_energy={precursor.CollisionEnergy:g} Mods={precursor.Mods} "
-                f"ModString={name}//{precursor.ModString}/{z}\n"
-                f"Num peaks: {end - start}\n"
-            )
-            msp.writelines(f"{peak}\n" for peak in peaks[start:end])
-            start = end
+    lines = (
+        fragments["FragmentMz"].map("{:.5f}".format).astype(str)
+        + "\t"
+        + fragments["RelativeIntensity"].map("{:.6g}".format).astype(str)
+        + '\t"'
+        + ion
+        + '/0.0ppm"\n'
+    ).groupby(fragments["spectrum"])
+    peaks, counts = lines.agg("".join), lines.size()
+    spectra = []
+    for row, precursor in enumerate(precursors.itertuples(index=False)):
+        name, z = precursor.StrippedPeptide, precursor.PrecursorCharge
+        spectra.append(
+            f"Name: {name}/{z}\nMW: {precursor.PrecursorMz}\n"
+            f"Comment: Parent={precursor.PrecursorMz} "
+            f"Collision_energy={precursor.CollisionEnergy:g} Mods={precursor.Mods} "
+            f"ModString={name}//{precursor.ModString}/{z}\n"
+            f"Num peaks: {counts.get(row, 0)}\n{peaks.get(row, '')}"
+        )
+    Path(path).write_text("\n".join(spectra), encoding="utf-8")
 
 
 def write_library(
@@ -296,7 +236,21 @@ def write_library(
         precursors, intensities, fragment_mz, max_fragment_charge, min_intensity
     )
     write_msp(f"{prefix}.msp", precursors, fragments)
-    table = fragments[CSV_COLUMNS].assign(PrecursorMz=fragments["PrecursorMz"].round(5))
+    columns = [
+        "RelativeIntensity",
+        "FragmentMz",
+        "ModifiedPeptide",
+        "LabeledPeptide",
+        "StrippedPeptide",
+        "PrecursorCharge",
+        "PrecursorMz",
+        "CollisionEnergy",
+        "FragmentNumber",
+        "FragmentType",
+        "FragmentCharge",
+        "FragmentLossType",
+    ]
+    table = fragments[columns].assign(PrecursorMz=fragments["PrecursorMz"].round(5))
     table.to_csv(f"{prefix}.csv", index=False)
     return len(fragments)
 
